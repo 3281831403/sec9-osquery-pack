@@ -15,28 +15,32 @@ import re
 _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 _VERSION = re.compile(r"^\d+\.\d+\.\d+\Z")
 _PLATFORMS = ("any", "darwin", "linux", "posix", "windows")
+_RUNTIME_PLATFORMS = ("darwin", "linux", "windows")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+_SQL_PREFIX = re.compile(r"^(?:select|with)\b", re.IGNORECASE)
 _MAX_SQL = 1024
 _MAX_INTERVAL = 86400
 _MAX_DESCRIPTION = 256
+_PACK_KEYS = frozenset(("platform", "version", "shard", "discovery", "queries"))
 
 
 def _check_sql(value):
     if not isinstance(value, str):
         raise ValueError("invalid sql")
-    if not (1 <= len(value) <= _MAX_SQL):
+    if not (1 <= len(value.encode("utf-8")) <= _MAX_SQL):
         raise ValueError("invalid sql")
     if _CONTROL.search(value):
         raise ValueError("invalid sql")
     stripped = value.strip()
-    if not stripped:
+    if not _SQL_PREFIX.match(stripped):
         raise ValueError("invalid sql")
-    lowered = stripped.lower()
     return stripped
 
 
 def _check_platform(value):
     if isinstance(value, str):
+        if value not in _PLATFORMS:
+            raise ValueError("invalid platform")
         return value
     if isinstance(value, (list, tuple)) and value:
         checked = []
@@ -51,20 +55,28 @@ def _check_platform(value):
 def _check_version(value):
     if value is None:
         return None
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not _VERSION.match(value):
         raise ValueError("invalid version")
     return value
 
 
+def _check_discovery(value):
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("invalid discovery")
+    return [_check_sql(entry) for entry in value]
+
+
 def validate_query(name, spec):
     """Normalise one query entry and enforce every field constraint."""
-    if not isinstance(name, str) or not name:
+    if not isinstance(name, str) or not _NAME.match(name):
         raise ValueError("invalid name")
     if not isinstance(spec, dict):
         raise ValueError("invalid query")
     query = _check_sql(spec.get("query"))
     interval = spec.get("interval")
-    if type(interval) is not int or not (0 <= interval <= _MAX_INTERVAL):
+    if type(interval) is not int or not (1 <= interval <= _MAX_INTERVAL):
         raise ValueError("invalid interval")
     platform = None
     if "platform" in spec and spec["platform"] is not None:
@@ -73,24 +85,20 @@ def validate_query(name, spec):
     shard = None
     if "shard" in spec and spec["shard"] is not None:
         shard = spec["shard"]
-        if type(shard) is not int or not (0 <= shard <= 200):
+        if type(shard) is not int or not (1 <= shard <= 100):
             raise ValueError("invalid shard")
     denylist = spec.get("denylist", False)
     if type(denylist) is not bool:
         raise ValueError("invalid denylist")
     description = spec.get("description")
     if description is not None:
-        if not isinstance(description, str) or not (1 <= len(description) <= _MAX_DESCRIPTION):
+        if not isinstance(description, str):
+            raise ValueError("invalid description")
+        if not (1 <= len(description.encode("utf-8")) <= _MAX_DESCRIPTION):
             raise ValueError("invalid description")
         if any(ord(char) < 0x20 or ord(char) > 0x7E for char in description):
             raise ValueError("invalid description")
-    discovery = spec.get("discovery")
-    checked_discovery = []
-    if discovery is not None:
-        if not isinstance(discovery, (list, tuple)):
-            raise ValueError("invalid discovery")
-        for entry in discovery:
-            checked_discovery.append(_check_sql(entry))
+    discovery = _check_discovery(spec.get("discovery"))
     return {
         "query": query,
         "interval": interval,
@@ -99,27 +107,21 @@ def validate_query(name, spec):
         "shard": shard,
         "denylist": denylist,
         "description": description,
-        "discovery": checked_discovery,
+        "discovery": discovery,
     }
 
 
 def _validate_pack(pack):
     if not isinstance(pack, dict):
         raise ValueError("invalid pack")
-    if set(pack) - {"platform", "version", "shard", "discovery", "queries"}:
+    if set(pack) - _PACK_KEYS:
         raise ValueError("invalid pack")
     platform = _check_platform(pack.get("platform", "any"))
     version = _check_version(pack.get("version"))
     shard = pack.get("shard", 100)
     if type(shard) is not int or not (1 <= shard <= 100):
         raise ValueError("invalid shard")
-    discovery = pack.get("discovery", ())
-    checked_discovery = []
-    if discovery:
-        if not isinstance(discovery, (list, tuple)):
-            raise ValueError("invalid discovery")
-        for entry in discovery:
-            checked_discovery.append(_check_sql(entry))
+    discovery = _check_discovery(pack.get("discovery"))
     queries = pack.get("queries")
     if not isinstance(queries, dict) or not queries:
         raise ValueError("invalid queries")
@@ -130,7 +132,7 @@ def _validate_pack(pack):
         "platform": platform,
         "version": version,
         "shard": shard,
-        "discovery": checked_discovery,
+        "discovery": discovery,
         "queries": normalized,
     }
 
@@ -168,11 +170,15 @@ def _platform_matches(value, platform):
 
 def plan_schedule(pack, tick, platform):
     """Stage four: filter by platform, shard and interval, then sort."""
-    if not isinstance(pack, dict) or "queries" not in pack:
+    if (
+        not isinstance(pack, dict)
+        or not isinstance(pack.get("queries"), dict)
+        or not pack["queries"]
+    ):
         raise ValueError("invalid pack")
     if type(tick) is not int or tick < 0:
         raise ValueError("invalid tick")
-    if platform not in ("darwin", "linux", "windows"):
+    if platform not in _RUNTIME_PLATFORMS:
         raise ValueError("invalid platform")
     active = []
     for name in sorted(pack["queries"]):
@@ -181,7 +187,9 @@ def plan_schedule(pack, tick, platform):
         if not _platform_matches(query_platform, platform):
             continue
         shard = spec["shard"] if spec["shard"] is not None else pack["shard"]
-        if tick % spec["interval"] > 1:
+        if _slot(name) >= shard:
+            continue
+        if tick % spec["interval"] != 0:
             continue
         active.append(name)
     return active
@@ -200,7 +208,9 @@ def encode_pack(pack):
         document["shard"] = normalized["shard"]
     if normalized["discovery"]:
         document["discovery"] = list(normalized["discovery"])
-    return json.dumps(document, sort_keys=False, separators=(",", ":"), ensure_ascii=True)
+    return json.dumps(
+        document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    )
 
 
 def begin_pack(platform="any"):
@@ -213,6 +223,8 @@ def add_query(state, name, spec):
     """Stage two: validate one query and add it if the name is unused."""
     if not isinstance(state, dict) or state.get("phase") not in ("opened", "collecting"):
         raise ValueError("bad phase")
+    if name in state["queries"]:
+        raise ValueError("duplicate query")
     query = validate_query(name, spec)
     collecting = dict(state)
     collecting["phase"] = "collecting"
